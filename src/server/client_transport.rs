@@ -44,15 +44,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 #[cfg(unix)]
 const OBSERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Control frames a client may leave unread before the server drops it.
-/// Control frames are never discarded, and shell clients get a full endpoint
-/// snapshot on every session change, so a client that stops reading would
-/// otherwise keep growing the server's memory for as long as it stays connected.
-/// The bound leaves room for several maximum-size graphics frames.
-const MAX_PENDING_CONTROL_BYTES: usize = 4 * MAX_GRAPHICS_FRAME_SIZE;
-
 /// Maximum input payload size (bytes) for a single `ClientMessage::Input`.
 const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
+const MAX_CLIENT_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CLIENT_SHELL_DIMENSION: u16 = 4096;
 const MAX_CLIENT_SHELL_CELLS: u32 = 1_000_000;
 const MAX_CLIENT_CELL_SIZE_PX: u32 = 4096;
@@ -124,6 +118,19 @@ fn decode_endpoint_request(request: &str) -> serde_json::Result<DecodedEndpointR
 /// Maximum structured input events accepted in one client message.
 const MAX_INPUT_EVENT_BATCH: usize = 4096;
 
+#[cfg(test)]
+fn split_control_frames(data: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut offset = 0;
+    while offset < data.len() {
+        let length = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        let end = offset + 4 + length;
+        frames.push(data[offset..end].to_vec());
+        offset = end;
+    }
+    frames
+}
+
 /// Channels owned by the server side of a client writer thread.
 #[derive(Clone, Debug)]
 pub(crate) struct ClientWriter {
@@ -151,9 +158,16 @@ impl ClientWriter {
     #[cfg(all(test, unix))]
     pub(crate) fn test_drain(&self) -> Vec<Vec<u8>> {
         let mut state = self.render.queue.lock_state();
-        let mut frames = state.control.drain(..).collect::<Vec<_>>();
+        let mut frames = Vec::new();
+        while let Some(item) = state.take_control() {
+            match item {
+                ClientWriteItem::Control(data) => frames.extend(split_control_frames(data)),
+                ClientWriteItem::Render(_) => unreachable!(),
+            }
+        }
         frames.extend(state.ordered.drain(..));
         frames.extend(state.render.take());
+        state.retained_bytes = 0;
         frames
     }
 
@@ -183,10 +197,16 @@ impl ClientWriter {
         };
         std::thread::spawn(move || {
             while let Some(item) = drain.recv() {
+                let retained = item.retained_control_bytes();
                 let sent = match item {
-                    ClientWriteItem::Control(data) => control.send(data).is_ok(),
+                    ClientWriteItem::Control(data) => split_control_frames(data)
+                        .into_iter()
+                        .all(|frame| control.send(frame).is_ok()),
                     ClientWriteItem::Render(data) => render.send(data).is_ok(),
                 };
+                if let Some(retained) = retained {
+                    drain.release(retained);
+                }
                 if !sent {
                     break;
                 }
@@ -246,6 +266,11 @@ impl ClientControlWriter {
     pub(crate) fn send(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
         self.queue.send_control(data)
     }
+
+    /// One revision's optional view projection, completion map, and snapshot in wire order.
+    pub(crate) fn send_state(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+        self.queue.send_state(data)
+    }
 }
 
 impl ClientRenderWriter {
@@ -275,20 +300,34 @@ impl ClientRenderWriter {
 struct ClientWriterQueue {
     state: Mutex<ClientWriterQueueState>,
     ready: Condvar,
-    /// Shut down when the client falls too far behind, so the writer blocked on
-    /// the full socket and the reader waiting on it both exit.
-    #[cfg(unix)]
-    stream: std::sync::OnceLock<LocalStream>,
+    max_bytes: usize,
+    client_id: u64,
+    disconnect_stream: Option<LocalStream>,
 }
 
 #[derive(Debug, Default)]
 struct ClientWriterQueueState {
     control: VecDeque<Vec<u8>>,
-    control_bytes: usize,
+    pending_state: Option<Vec<u8>>,
+    controls_before_state: usize,
     ordered: VecDeque<Vec<u8>>,
     render: Option<Vec<u8>>,
+    retained_bytes: usize,
     senders: usize,
     writer_alive: bool,
+}
+
+impl ClientWriterQueueState {
+    fn take_control(&mut self) -> Option<ClientWriteItem> {
+        if self.controls_before_state == 0 {
+            if let Some(frames) = self.pending_state.take() {
+                return Some(ClientWriteItem::Control(frames));
+            }
+        }
+        let data = self.control.pop_front()?;
+        self.controls_before_state = self.controls_before_state.saturating_sub(1);
+        Some(ClientWriteItem::Control(data))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -297,22 +336,41 @@ enum ClientWriteItem {
     Render(Vec<u8>),
 }
 
+fn frame_retained_bytes(data: &Vec<u8>) -> usize {
+    data.capacity()
+        .saturating_add(std::mem::size_of::<Vec<u8>>())
+}
+
+impl ClientWriteItem {
+    fn retained_control_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Control(data) => Some(frame_retained_bytes(data)),
+            Self::Render(_) => None,
+        }
+    }
+}
+
 impl ClientWriterQueue {
+    #[cfg(test)]
     fn new() -> Arc<Self> {
+        Self::with_limit(0, MAX_CLIENT_CONTROL_BYTES, None)
+    }
+
+    fn with_limit(
+        client_id: u64,
+        max_bytes: usize,
+        disconnect_stream: Option<LocalStream>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ClientWriterQueueState {
                 writer_alive: true,
                 ..ClientWriterQueueState::default()
             }),
             ready: Condvar::new(),
-            #[cfg(unix)]
-            stream: std::sync::OnceLock::new(),
+            max_bytes,
+            client_id,
+            disconnect_stream,
         })
-    }
-
-    #[cfg(unix)]
-    fn shut_down_stream_on_overflow(&self, stream: LocalStream) {
-        let _ = self.stream.set(stream);
     }
 
     fn add_sender(&self) {
@@ -326,33 +384,47 @@ impl ClientWriterQueue {
         self.ready.notify_one();
     }
 
+    fn reserve(&self, state: &mut ClientWriterQueueState, added: usize, removed: usize) -> bool {
+        let retained = state.retained_bytes.saturating_sub(removed);
+        if added > self.max_bytes.saturating_sub(retained) {
+            return false;
+        }
+        state.retained_bytes = retained + added;
+        true
+    }
+
     fn send_control(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
         let mut state = self.lock_state();
         if !state.writer_alive {
             return Err(SendError(data));
         }
-        let pending = state.control_bytes.saturating_add(data.len());
-        if pending > MAX_PENDING_CONTROL_BYTES {
-            warn!(
-                pending_bytes = state.control_bytes,
-                "client stopped reading control frames, dropping it"
-            );
-            state.writer_alive = false;
-            state.control.clear();
-            state.control_bytes = 0;
-            state.render = None;
-            state.ordered.clear();
-            self.ready.notify_all();
+        if !self.reserve(&mut state, frame_retained_bytes(&data), 0) {
             drop(state);
-            #[cfg(unix)]
-            if let Some(stream) = self.stream.get() {
-                let _ = crate::platform::shutdown_client_stream(stream);
-            }
+            self.disconnect_overflow();
             return Err(SendError(data));
         }
-        state.control_bytes = pending;
         state.control.push_back(data);
         self.ready.notify_one();
+        Ok(())
+    }
+
+    fn send_state(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+        let mut state = self.lock_state();
+        if !state.writer_alive {
+            return Err(SendError(data));
+        }
+        let replaced = state.pending_state.as_ref().map_or(0, frame_retained_bytes);
+        if !self.reserve(&mut state, frame_retained_bytes(&data), replaced) {
+            drop(state);
+            self.disconnect_overflow();
+            return Err(SendError(data));
+        }
+        let previous = state.pending_state.replace(data);
+        // The newest revision follows every reliable control published before it.
+        state.controls_before_state = state.control.len();
+        self.ready.notify_one();
+        drop(state);
+        drop(previous);
         Ok(())
     }
 
@@ -398,9 +470,8 @@ impl ClientWriterQueue {
             if !state.writer_alive {
                 return None;
             }
-            if let Some(data) = state.control.pop_front() {
-                state.control_bytes = state.control_bytes.saturating_sub(data.len());
-                return Some(ClientWriteItem::Control(data));
+            if let Some(item) = state.take_control() {
+                return Some(item);
             }
             if let Some(data) = state.ordered.pop_front() {
                 self.ready.notify_one();
@@ -419,11 +490,34 @@ impl ClientWriterQueue {
         }
     }
 
+    fn release(&self, bytes: usize) {
+        let mut state = self.lock_state();
+        state.retained_bytes = state.retained_bytes.saturating_sub(bytes);
+    }
+
+    fn disconnect_overflow(&self) {
+        warn!(
+            client_id = self.client_id,
+            limit = self.max_bytes,
+            "client exceeded outbound control queue byte limit"
+        );
+        self.close_writer();
+        if let Some(stream) = &self.disconnect_stream {
+            if let Err(err) = crate::platform::shutdown_client_stream(stream) {
+                debug!(err = %err, "failed to shut down overflowing client");
+            }
+        }
+    }
+
     fn close_writer(&self) {
         let mut state = self.lock_state();
         state.writer_alive = false;
+        state.control.clear();
+        state.pending_state = None;
+        state.controls_before_state = 0;
         state.render = None;
         state.ordered.clear();
+        state.retained_bytes = 0;
         self.ready.notify_all();
     }
 
@@ -898,9 +992,11 @@ pub(crate) fn handle_client_handshake(
     )?;
 
     // Create separate channels for reliable control messages and droppable renders.
-    let writer_queue = ClientWriterQueue::new();
-    #[cfg(unix)]
-    writer_queue.shut_down_stream_on_overflow(stream.try_clone()?);
+    let writer_queue = ClientWriterQueue::with_limit(
+        client_id,
+        MAX_CLIENT_CONTROL_BYTES,
+        Some(stream.try_clone()?),
+    );
     let writer = ClientWriter {
         control: ClientControlWriter::queue(writer_queue.clone()),
         render: ClientRenderWriter::queue(writer_queue.clone()),
@@ -1000,6 +1096,7 @@ fn client_writer_loop(
     server_event_tx: mpsc::Sender<ServerEvent>,
 ) {
     while let Some(item) = writer_queue.recv() {
+        let retained = item.retained_control_bytes();
         let written = match item {
             ClientWriteItem::Control(data) => write_framed_bytes(&mut stream, &data),
             ClientWriteItem::Render(data) => {
@@ -1008,6 +1105,9 @@ fn client_writer_loop(
                 write_framed_bytes(&mut stream, &data)
             }
         };
+        if let Some(retained) = retained {
+            writer_queue.release(retained);
+        }
         if !written {
             let _ = server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
             break;
@@ -1582,6 +1682,191 @@ mod tests {
     }
 
     #[test]
+    fn pending_state_replacement_keeps_matching_revision_and_control_order() {
+        let (writer, queue) = test_queue_writer();
+        let state = |revision| vec![b'v', revision, b'c', revision, b's', revision];
+        writer.control.send(b"first".to_vec()).unwrap();
+        writer.control.send_state(state(1)).unwrap();
+        writer.control.send(b"notification".to_vec()).unwrap();
+        writer.control.send_state(state(2)).unwrap();
+        writer.control.send(b"clipboard".to_vec()).unwrap();
+        drop(writer);
+
+        assert_eq!(
+            queue.recv(),
+            Some(ClientWriteItem::Control(b"first".to_vec()))
+        );
+        assert_eq!(
+            queue.recv(),
+            Some(ClientWriteItem::Control(b"notification".to_vec()))
+        );
+        assert_eq!(queue.recv(), Some(ClientWriteItem::Control(state(2))));
+        assert_eq!(
+            queue.recv(),
+            Some(ClientWriteItem::Control(b"clipboard".to_vec()))
+        );
+        assert_eq!(queue.recv(), None);
+    }
+
+    #[test]
+    fn state_coalescing_releases_replaced_bytes_and_preserves_claimed_revision() {
+        let queue = ClientWriterQueue::with_limit(0, 32 * 1024, None);
+        let control = ClientControlWriter::queue(queue.clone());
+        let state = |revision| vec![revision; 8 * 1024];
+        control.send_state(state(1)).unwrap();
+        let claimed = queue.recv().unwrap();
+        for revision in 2..=250 {
+            control.send_state(state(revision)).unwrap();
+        }
+        assert_eq!(claimed, ClientWriteItem::Control(state(1)));
+        queue.release(claimed.retained_control_bytes().unwrap());
+        assert_eq!(queue.recv(), Some(ClientWriteItem::Control(state(250))));
+        drop(control);
+        assert_eq!(queue.recv(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_byte_cap_disconnects_and_releases_blocked_transport_threads() {
+        assert_byte_cap_releases_transport_threads();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_byte_cap_releases_blocked_writer_and_reader() {
+        assert_byte_cap_releases_transport_threads();
+    }
+
+    fn assert_byte_cap_releases_transport_threads() {
+        let (mut client, server, _path) = local_stream_pair("client-byte-cap");
+        #[cfg(unix)]
+        limit_local_stream_buffers(&server);
+        let queue =
+            ClientWriterQueue::with_limit(15, 512 * 1024, Some(server.try_clone().unwrap()));
+        let control = ClientControlWriter::queue(queue.clone());
+        let write_stream = server.try_clone().unwrap();
+        let (events, mut event_rx) = mpsc::channel(8);
+        let read_events = events.clone();
+        let (reader_done_tx, reader_done) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result =
+                client_read_loop(server, 15, &read_events, &Arc::new(AtomicBool::new(false)));
+            reader_done_tx.send(result).unwrap();
+        });
+        let writer_queue = queue.clone();
+        let (writer_done_tx, writer_done) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            client_writer_loop(write_stream, 15, writer_queue, events);
+            writer_done_tx.send(()).unwrap();
+        });
+
+        control.send(vec![0; 256 * 1024]).unwrap();
+        // Reading one byte proves the first frame has been claimed by the writer.
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let first_reader = std::thread::spawn(move || {
+            let mut first = [0; 1];
+            let result = std::io::Read::read_exact(&mut client, &mut first);
+            first_tx.send((result, client)).unwrap();
+        });
+        let (first_result, _client) = first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        first_result.unwrap();
+        first_reader.join().unwrap();
+        assert!(control.send(vec![0; 256 * 1024]).is_err());
+        writer_done.recv_timeout(Duration::from_secs(2)).unwrap();
+        reader_done
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert!(matches!(
+            recv_server_event(&mut event_rx, "overflow disconnect"),
+            ServerEvent::ClientDisconnected { client_id: 15 }
+        ));
+        assert_eq!(queue.recv(), None);
+        assert!(control.send(vec![1]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graphics_render_backlog_does_not_charge_the_control_cap() {
+        let (client, server, _path) = local_stream_pair("graphics-control-budget");
+        limit_local_stream_buffers(&server);
+        client
+            .set_recv_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let queue = ClientWriterQueue::with_limit(21, 1024, Some(server.try_clone().unwrap()));
+        let output = ClientWriter {
+            control: ClientControlWriter::queue(queue.clone()),
+            render: ClientRenderWriter::queue(queue.clone()),
+        };
+        let (events, mut event_rx) = mpsc::channel(8);
+        let worker_queue = queue.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            client_writer_loop(server, 21, worker_queue, events);
+            done_tx.send(()).unwrap();
+        });
+        let graphics = |image| {
+            frame_server_message(&ServerMessage::Graphics {
+                bytes: vec![image; 32 * 1024],
+            })
+        };
+
+        output.render.try_send(graphics(1)).unwrap();
+        assert!(matches!(
+            recv_server_event(&mut event_rx, "first graphics claimed"),
+            ServerEvent::ClientWriterDrained { client_id: 21 }
+        ));
+        output.render.try_send(graphics(2)).unwrap();
+        output.render.send_ordered(graphics(3)).unwrap();
+        output
+            .control
+            .send(frame_server_message(&ServerMessage::WindowTitle {
+                title: Some("control still works".into()),
+            }))
+            .unwrap();
+
+        let mut reader = client;
+        let mut next_image = 1;
+        let mut received_control = false;
+        for _ in 0..4 {
+            let message: ServerMessage =
+                protocol::read_message(&mut reader, MAX_GRAPHICS_FRAME_SIZE).unwrap();
+            match message {
+                ServerMessage::Graphics { bytes } => {
+                    assert_eq!(bytes.first().copied(), Some(next_image));
+                    assert_eq!(bytes.len(), 32 * 1024);
+                    next_image += 1;
+                }
+                ServerMessage::WindowTitle { title } => {
+                    assert_eq!(title.as_deref(), Some("control still works"));
+                    assert!(!received_control);
+                    received_control = true;
+                }
+                _ => panic!("expected graphics or the reliable control"),
+            }
+        }
+        assert_eq!(next_image, 4);
+        assert!(received_control);
+        output
+            .control
+            .send(frame_server_message(&ServerMessage::ReloadSoundConfig))
+            .unwrap();
+        let last: ServerMessage = protocol::read_message(&mut reader, MAX_FRAME_SIZE).unwrap();
+        assert_eq!(last, ServerMessage::ReloadSoundConfig);
+        drop(output);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        while let Ok(event) = event_rx.try_recv() {
+            assert!(matches!(
+                event,
+                ServerEvent::ClientWriterDrained { client_id: 21 }
+            ));
+        }
+    }
+
+    #[test]
     fn client_writer_queue_keeps_render_slot_bounded() {
         let (writer, _queue) = test_queue_writer();
         let first = frame_server_message(&ServerMessage::WindowTitle {
@@ -1744,78 +2029,6 @@ mod tests {
             writer.render.try_send(vec![b'z']),
             Err(TrySendError::Disconnected(_))
         ));
-    }
-
-    #[test]
-    fn unread_control_backlog_is_bounded() {
-        // Nothing drains the queue, as with a shell client that stopped reading
-        // while every session change queues another endpoint snapshot.
-        let (writer, queue) = test_queue_writer();
-        let frame_bytes = MAX_GRAPHICS_FRAME_SIZE / 2;
-        let mut accepted = 0;
-        let mut dropped = false;
-        for _ in 0..=MAX_PENDING_CONTROL_BYTES / frame_bytes {
-            if writer.control.send(vec![b'x'; frame_bytes]).is_err() {
-                dropped = true;
-                break;
-            }
-            accepted += frame_bytes;
-        }
-        assert!(dropped, "control backlog grew past {accepted} bytes");
-        assert!(accepted <= MAX_PENDING_CONTROL_BYTES);
-        assert!(queue.lock_state().control.is_empty());
-        assert!(matches!(writer.control.send(vec![b'y']), Err(SendError(_))));
-        assert!(matches!(
-            writer.render.try_send(vec![b'z']),
-            Err(TrySendError::Disconnected(_))
-        ));
-        assert_eq!(queue.recv(), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn control_backlog_overflow_releases_stalled_writer_and_reader() {
-        let (_client, server, _path) = local_stream_pair("stalled-shell-client");
-        let writer_stream = server.try_clone().expect("clone writer stream");
-        let (writer, queue) = test_queue_writer();
-        queue.shut_down_stream_on_overflow(server.try_clone().expect("clone shutdown stream"));
-        let (events, _event_rx) = mpsc::channel(8);
-        let reader_events = events.clone();
-        let (reader_done_tx, reader_done) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let result = client_read_loop(
-                server,
-                15,
-                &reader_events,
-                &Arc::new(AtomicBool::new(false)),
-            );
-            let _ = reader_done_tx.send(result);
-        });
-        let (writer_done_tx, writer_done) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            client_writer_loop(writer_stream, 15, queue, events);
-            let _ = writer_done_tx.send(());
-        });
-
-        // The client never reads, so the writer blocks on the first large frame.
-        let frame_bytes = MAX_GRAPHICS_FRAME_SIZE / 2;
-        let mut sends = 0;
-        while writer.control.send(vec![b'x'; frame_bytes]).is_ok() {
-            sends += 1;
-            assert!(
-                sends <= 2 * MAX_PENDING_CONTROL_BYTES / frame_bytes,
-                "stalled client was never dropped"
-            );
-        }
-        writer_done
-            .recv_timeout(Duration::from_secs(2))
-            .expect("blocked writer released");
-        reader_done
-            .recv_timeout(Duration::from_secs(2))
-            .expect("reader released")
-            .unwrap();
-        worker.join().unwrap();
-        reader.join().unwrap();
     }
 
     /// Keeps both kernel socket buffers far below the frame size so the writer must
